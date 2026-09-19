@@ -1,0 +1,84 @@
+# Copy to .github/workflows/call-prism-build.yml on your default branch.
+name: Build Prism image when updated
+
+on:
+  schedule:
+    # Weekly on Sunday at 03:17 UTC. GitHub may delay scheduled runs.
+    - cron: "17 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check Prism commits from the last seven days
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      has_changes: ${{ steps.commits.outputs.has_changes }}
+      source_sha: ${{ steps.commits.outputs.source_sha }}
+    steps:
+      - name: Query the Prism branch
+        id: commits
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_HOST: github.com
+        run: |
+          set -euo pipefail
+          now="$(date -u +%s)"
+          since="$(date -u -d "@$((now - 7 * 24 * 60 * 60))" +'%Y-%m-%dT%H:%M:%SZ')"
+          until="$(date -u -d "@$now" +'%Y-%m-%dT%H:%M:%SZ')"
+          endpoint="repos/PrismML-Eng/llama.cpp/commits"
+          source_sha="$(gh api "$endpoint/prism" --jq '.sha')"
+          if [[ ! "$source_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::GitHub did not return a valid Prism commit SHA."
+            exit 1
+          fi
+
+          # Pin the query and build to the same branch snapshot.
+          # One result is enough to establish that a recent commit exists.
+          recent_sha="$(gh api --method GET "$endpoint" \
+            -f sha="$source_sha" \
+            -f since="$since" \
+            -f until="$until" \
+            -f per_page=1 \
+            --jq '.[0].sha // empty')"
+          has_changes=false
+          if [[ -n "$recent_sha" ]]; then
+            if [[ ! "$recent_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::GitHub returned an invalid recent commit SHA."
+              exit 1
+            fi
+            has_changes=true
+          fi
+
+          {
+            echo "has_changes=$has_changes"
+            echo "source_sha=$source_sha"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo '## Prism weekly update check'
+            printf -- '- Branch: `PrismML-Eng/llama.cpp:prism`\n'
+            printf -- '- Commit date window: `%s` to `%s`\n' "$since" "$until"
+            printf -- '- Branch snapshot: `%s`\n' "$source_sha"
+            if [[ "$has_changes" == true ]]; then
+              echo '- Recent commits found; the image build will run.'
+            else
+              echo '- No commits in the last seven days; the image build is skipped.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  image:
+    needs: check
+    if: needs.check.outputs.has_changes == 'true'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/build-prism-cuda13.yml
+    with:
+      prism_ref: ${{ needs.check.outputs.source_sha }}
+      cuda_version: "13.3.0"
+      cuda_arch: default
+    # GITHUB_TOKEN is automatically available; secrets: inherit is not required.
