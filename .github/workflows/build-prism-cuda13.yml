@@ -1,0 +1,181 @@
+# Copy this file to .github/workflows/build-prism-cuda13.yml in your repository.
+# Builds Linux x86-64 using Prism's Dockerfile without modifying or forking it.
+name: Build Prism server-cuda13
+
+on:
+  workflow_dispatch:
+    inputs:
+      prism_ref:
+        description: "Prism branch, tag, or commit SHA (pin a SHA for repeatable source)"
+        type: string
+        default: prism
+      cuda_version:
+        description: "CUDA 13 image version available for Ubuntu 24.04"
+        type: string
+        default: "13.3.0"
+      cuda_arch:
+        description: "CUDA architectures: default, 89, 120a, 121a, or a semicolon-separated list"
+        type: string
+        default: default
+      runner:
+        description: "Linux x64 runner label; larger builds may need more RAM/disk"
+        type: string
+        default: ubuntu-24.04
+
+  workflow_call:
+    inputs:
+      prism_ref:
+        description: "Prism branch, tag, or commit SHA"
+        type: string
+        default: prism
+      cuda_version:
+        description: "CUDA 13 image version available for Ubuntu 24.04"
+        type: string
+        default: "13.3.0"
+      cuda_arch:
+        description: "CUDA architectures, or default for the fork's architecture set"
+        type: string
+        default: default
+      runner:
+        description: "Linux x64 runner label with Docker available"
+        type: string
+        default: ubuntu-24.04
+    outputs:
+      image:
+        description: "Published server-cuda13 image tag"
+        value: ${{ jobs.build.outputs.image }}
+      digest:
+        description: "Published image digest; use this to deploy the exact build"
+        value: ${{ jobs.build.outputs.digest }}
+      source_sha:
+        description: "Full Prism source commit SHA"
+        value: ${{ jobs.build.outputs.source_sha }}
+
+permissions:
+  contents: read
+  packages: write
+
+# All invocations update the same tag and cache, including calls from other workflows.
+concurrency:
+  group: prism-server-cuda13-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    outputs:
+      image: ${{ steps.metadata.outputs.image }}
+      digest: ${{ steps.build.outputs.digest }}
+      source_sha: ${{ steps.metadata.outputs.source_sha }}
+
+    steps:
+      - name: Validate build inputs
+        shell: bash
+        env:
+          CUDA_VERSION: ${{ inputs.cuda_version }}
+          CUDA_ARCH: ${{ inputs.cuda_arch }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$CUDA_VERSION" =~ ^13\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::cuda_version must be a CUDA 13 version such as 13.3.0."
+            exit 1
+          fi
+          arch_pattern='^[0-9]+[af]?(-real|-virtual)?(;[0-9]+[af]?(-real|-virtual)?)*$'
+          if [[ "$CUDA_ARCH" != default && ! "$CUDA_ARCH" =~ $arch_pattern ]]; then
+            echo "::error::cuda_arch must be default or a semicolon-separated CUDA architecture list."
+            exit 1
+          fi
+          if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
+            echo "::error::This workflow requires a Linux x64 runner."
+            exit 1
+          fi
+          docker info > /dev/null
+
+      - name: Check out Prism source directly
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: PrismML-Eng/llama.cpp
+          ref: ${{ inputs.prism_ref }}
+          path: prism-src
+          persist-credentials: false
+
+      - name: Prepare image metadata
+        id: metadata
+        shell: bash
+        env:
+          CUDA_VERSION: ${{ inputs.cuda_version }}
+        run: |
+          set -euo pipefail
+          image_repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          source_sha="$(git -C prism-src rev-parse HEAD)"
+          {
+            echo "image_repo=$image_repo"
+            echo "image=$image_repo:server-cuda13"
+            echo "source_image=$image_repo:server-cuda${CUDA_VERSION}-${source_sha:0:12}"
+            echo "source_sha=$source_sha"
+            echo "app_version=prism-${source_sha:0:12}"
+            echo "created=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          # Avoid running independent heavyweight build stages simultaneously.
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and publish the CUDA 13 server
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: ./prism-src
+          file: ./prism-src/.devops/cuda.Dockerfile
+          target: server
+          platforms: linux/amd64
+          pull: true
+          push: true
+          tags: |
+            ${{ steps.metadata.outputs.image }}
+            ${{ steps.metadata.outputs.source_image }}
+          build-args: |
+            CUDA_VERSION=${{ inputs.cuda_version }}
+            CUDA_DOCKER_ARCH=${{ inputs.cuda_arch }}
+            BUILD_DATE=${{ steps.metadata.outputs.created }}
+            APP_VERSION=${{ steps.metadata.outputs.app_version }}
+            APP_REVISION=${{ steps.metadata.outputs.source_sha }}
+            IMAGE_URL=https://github.com/PrismML-Eng/llama.cpp
+            IMAGE_SOURCE=${{ github.server_url }}/${{ github.repository }}
+          labels: |
+            io.prismml.source.repository=https://github.com/PrismML-Eng/llama.cpp
+            io.prismml.source.revision=${{ steps.metadata.outputs.source_sha }}
+          # Registry caching avoids GitHub Actions' smaller repository cache quota.
+          cache-from: type=registry,ref=${{ steps.metadata.outputs.image_repo }}:buildcache-server-cuda13
+          cache-to: type=registry,ref=${{ steps.metadata.outputs.image_repo }}:buildcache-server-cuda13,mode=max
+
+      - name: Record published image
+        shell: bash
+        env:
+          IMAGE: ${{ steps.metadata.outputs.image }}
+          IMAGE_REPO: ${{ steps.metadata.outputs.image_repo }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          SOURCE_SHA: ${{ steps.metadata.outputs.source_sha }}
+          CUDA_VERSION: ${{ inputs.cuda_version }}
+          CUDA_ARCH: ${{ inputs.cuda_arch }}
+        run: |
+          set -euo pipefail
+          {
+            echo '## Prism server-cuda13'
+            printf -- '- Image: `%s`\n' "$IMAGE"
+            printf -- '- Exact image: `%s@%s`\n' "$IMAGE_REPO" "$DIGEST"
+            printf -- '- Source: [PrismML-Eng/llama.cpp @ %s](https://github.com/PrismML-Eng/llama.cpp/commit/%s)\n' "$SOURCE_SHA" "$SOURCE_SHA"
+            printf -- '- CUDA: `%s`; GPU architectures: `%s`; platform: `linux/amd64`\n' "$CUDA_VERSION" "$CUDA_ARCH"
+          } >> "$GITHUB_STEP_SUMMARY"
