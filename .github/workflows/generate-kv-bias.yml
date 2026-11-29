@@ -1,0 +1,251 @@
+name: Generate KV mean-centering bias
+
+on:
+  workflow_dispatch:
+    inputs:
+      hf_repo:
+        description: "Hugging Face model repo (owner/name)"
+        type: string
+        default: "AtomicChat/Ternary-Bonsai-2.5-27B-Uncensored-GGUF"
+      model_file:
+        description: "GGUF filename inside the Hugging Face repo"
+        type: string
+        default: "Ternary-Bonsai-2.5-27B-Uncensored-PTQ1_0.gguf"
+      output_path:
+        description: "Repo path to commit bias GGUF (leave empty for kv-bias/<model>-kv-bias.gguf)"
+        type: string
+        default: ""
+      chunks:
+        description: "Number of calibration chunks to process"
+        type: string
+        default: "12"
+      ctx_size:
+        description: "Tokens per calibration chunk"
+        type: string
+        default: "512"
+      corpus_url:
+        description: "Plain-text calibration corpus URL"
+        type: string
+        default: "https://gist.githubusercontent.com/bartowski1182/eb213dccb3571f863da82e99418f81e8/raw/calibration_datav3.txt"
+      prism_release:
+        description: "PrismML-Eng/llama.cpp release tag (or 'latest')"
+        type: string
+        default: "latest"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: generate-kv-bias-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  calibrate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Validate inputs and prepare workspace
+        id: prep
+        shell: bash
+        env:
+          HF_REPO: ${{ inputs.hf_repo }}
+          MODEL_FILE: ${{ inputs.model_file }}
+          OUTPUT_PATH: ${{ inputs.output_path }}
+          CHUNKS: ${{ inputs.chunks }}
+          CTX_SIZE: ${{ inputs.ctx_size }}
+          CORPUS_URL: ${{ inputs.corpus_url }}
+          PRISM_RELEASE: ${{ inputs.prism_release }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$HF_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid hf_repo: $HF_REPO"
+            exit 1
+          fi
+          if [[ ! "$MODEL_FILE" =~ ^[A-Za-z0-9._/-]+\.gguf$ || "$MODEL_FILE" == *".."* || "$MODEL_FILE" == /* ]]; then
+            echo "::error::Invalid model_file: $MODEL_FILE"
+            exit 1
+          fi
+          if [[ ! "$CHUNKS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::chunks must be a positive integer."
+            exit 1
+          fi
+          if [[ ! "$CTX_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::ctx_size must be a positive integer."
+            exit 1
+          fi
+          if [[ ! "$CORPUS_URL" =~ ^https:// ]]; then
+            echo "::error::corpus_url must start with https://"
+            exit 1
+          fi
+
+          if [[ -z "$OUTPUT_PATH" ]]; then
+            base_name="$(basename "$MODEL_FILE" .gguf)"
+            OUTPUT_PATH="kv-bias/${base_name}-kv-bias.gguf"
+          fi
+          if [[ "$OUTPUT_PATH" == *".."* || "$OUTPUT_PATH" == /* || ! "$OUTPUT_PATH" =~ \.gguf$ ]]; then
+            echo "::error::Invalid output_path: $OUTPUT_PATH"
+            exit 1
+          fi
+
+          # Ensure plenty of free disk space for the model download
+          avail_gb="$(df -BG --output=avail /tmp | tail -n1 | tr -dc '0-9')"
+          echo "Available disk on /tmp: ${avail_gb}G"
+          if (( avail_gb < 12 )); then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+            df -h /tmp
+          fi
+
+          {
+            echo "output_path=$OUTPUT_PATH"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download PrismML llama-kv-mean-center binary
+        id: bin
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PRISM_RELEASE: ${{ inputs.prism_release }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/prism-bin
+          if [[ "$PRISM_RELEASE" == "latest" ]]; then
+            release_json="$(gh api repos/PrismML-Eng/llama.cpp/releases/latest)"
+          else
+            release_json="$(gh api "repos/PrismML-Eng/llama.cpp/releases/tags/${PRISM_RELEASE}")"
+          fi
+          tag="$(jq -r '.tag_name' <<< "$release_json")"
+          asset_url="$(jq -r '.assets[] | select(.name | endswith("-bin-ubuntu-x64.tar.gz")) | .browser_download_url' <<< "$release_json" | head -n1)"
+          if [[ -z "$asset_url" ]]; then
+            echo "::error::Could not find Ubuntu x64 CPU tarball in PrismML release $tag"
+            exit 1
+          fi
+
+          echo "Downloading $asset_url"
+          curl -fL --retry 3 -o /tmp/prism-cpu.tar.gz "$asset_url"
+          tar -xzf /tmp/prism-cpu.tar.gz -C /tmp/prism-bin
+          rm -f /tmp/prism-cpu.tar.gz
+
+          tool_path="$(find /tmp/prism-bin -type f -name 'llama-kv-mean-center' | head -n1)"
+          if [[ -z "$tool_path" ]]; then
+            echo "::error::llama-kv-mean-center not found in release $tag"
+            exit 1
+          fi
+          chmod +x "$tool_path"
+          bin_dir="$(dirname "$tool_path")"
+          {
+            echo "release_tag=$tag"
+            echo "tool_path=$tool_path"
+            echo "bin_dir=$bin_dir"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download model and calibration corpus
+        shell: bash
+        env:
+          HF_REPO: ${{ inputs.hf_repo }}
+          MODEL_FILE: ${{ inputs.model_file }}
+          CORPUS_URL: ${{ inputs.corpus_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/kv-work
+          model_url="https://huggingface.co/${HF_REPO}/resolve/main/${MODEL_FILE}"
+          echo "Downloading model: $model_url"
+          curl -fL --retry 3 --retry-delay 5 -o /tmp/kv-work/model.gguf "$model_url"
+          ls -lh /tmp/kv-work/model.gguf
+
+          echo "Downloading calibration corpus: $CORPUS_URL"
+          curl -fL --retry 3 --retry-delay 5 -o /tmp/kv-work/calib.txt "$CORPUS_URL"
+          ls -lh /tmp/kv-work/calib.txt
+
+      - name: Compute K-cache mean-centering bias (Q4_0 rotated basis)
+        id: run_calib
+        shell: bash
+        env:
+          TOOL_PATH: ${{ steps.bin.outputs.tool_path }}
+          BIN_DIR: ${{ steps.bin.outputs.bin_dir }}
+          CHUNKS: ${{ inputs.chunks }}
+          CTX_SIZE: ${{ inputs.ctx_size }}
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="${BIN_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          "$TOOL_PATH" \
+            -m /tmp/kv-work/model.gguf \
+            -f /tmp/kv-work/calib.txt \
+            -o /tmp/kv-work/bias.gguf \
+            -ctk q4_0 \
+            -fa on \
+            -ngl 0 \
+            -c "$CTX_SIZE" \
+            --chunks "$CHUNKS" \
+            -t "$(nproc)" 2>&1 | tee /tmp/kv-work/calib.log
+
+          if [[ ! -s /tmp/kv-work/bias.gguf ]]; then
+            echo "::error::Bias GGUF was not created or is empty."
+            exit 1
+          fi
+          if ! grep -q "measured with K rotation active" /tmp/kv-work/calib.log; then
+            echo "::error::Expected bias calibrated with K rotation active for -ctk q4_0."
+            exit 1
+          fi
+
+          sha256="$(sha256sum /tmp/kv-work/bias.gguf | awk '{print $1}')"
+          bytes="$(stat -c%s /tmp/kv-work/bias.gguf)"
+          {
+            echo "sha256=$sha256"
+            echo "bytes=$bytes"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Commit bias file to repository
+        shell: bash
+        env:
+          OUTPUT_PATH: ${{ steps.prep.outputs.output_path }}
+          HF_REPO: ${{ inputs.hf_repo }}
+          MODEL_FILE: ${{ inputs.model_file }}
+          CHUNKS: ${{ inputs.chunks }}
+          CTX_SIZE: ${{ inputs.ctx_size }}
+          RELEASE_TAG: ${{ steps.bin.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$OUTPUT_PATH")"
+          cp /tmp/kv-work/bias.gguf "$OUTPUT_PATH"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add "$OUTPUT_PATH"
+          if git diff --cached --quiet; then
+            echo "No changes to commit (identical bias file already present)."
+          else
+            git commit -m "chore: update KV mean-centering bias for ${MODEL_FILE}" \
+              -m "Model: ${HF_REPO}/${MODEL_FILE}" \
+              -m "Calibrated with -ctk q4_0 -fa on (${CHUNKS}x${CTX_SIZE} tokens) using PrismML ${RELEASE_TAG}."
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
+      - name: Write summary
+        shell: bash
+        env:
+          OUTPUT_PATH: ${{ steps.prep.outputs.output_path }}
+          HF_REPO: ${{ inputs.hf_repo }}
+          MODEL_FILE: ${{ inputs.model_file }}
+          CHUNKS: ${{ inputs.chunks }}
+          CTX_SIZE: ${{ inputs.ctx_size }}
+          RELEASE_TAG: ${{ steps.bin.outputs.release_tag }}
+          SHA256: ${{ steps.run_calib.outputs.sha256 }}
+          BYTES: ${{ steps.run_calib.outputs.bytes }}
+        run: |
+          set -euo pipefail
+          raw_url="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_REF_NAME}/${OUTPUT_PATH}"
+          {
+            echo "## KV mean-centering bias generated"
+            printf -- '- Model: `%s/%s`\n' "$HF_REPO" "$MODEL_FILE"
+            printf -- '- Committed path: `%s` (%s bytes)\n' "$OUTPUT_PATH" "$BYTES"
+            printf -- '- SHA-256: `%s`\n' "$SHA256"
+            printf -- '- Calibration: `%s` chunks × `%s` tokens (`-ctk q4_0 -fa on`, K rotation active)\n' "$CHUNKS" "$CTX_SIZE"
+            printf -- '- Binary release: `%s`\n' "$RELEASE_TAG"
+            printf -- '- Download: `%s`\n' "$raw_url"
+            printf -- '- Serve flags: `-fa on -ctk q4_0 -ctv pq2_0m --kv-mean-center /path/to/%s`\n' "$(basename "$OUTPUT_PATH")"
+          } >> "$GITHUB_STEP_SUMMARY"
